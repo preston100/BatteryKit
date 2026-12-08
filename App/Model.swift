@@ -10,6 +10,22 @@ enum HistoryRange: String, CaseIterable, Identifiable {
     var seconds: Double { self == .day ? 24 * 3600 : 7 * 24 * 3600 }
 }
 
+/// Temperatures are stored and compared in °C everywhere; this only changes how they are shown.
+enum TempUnit {
+    static var fahrenheit: Bool = (UserDefaults.standard.object(forKey: "fahrenheit") as? Bool)
+        ?? (Locale.current.measurementSystem == .us)
+
+    static var symbol: String { fahrenheit ? "°F" : "°C" }
+    static func value(_ celsius: Double) -> Double { fahrenheit ? celsius * 9 / 5 + 32 : celsius }
+    static func text(_ celsius: Double, decimals: Int = 1) -> String {
+        String(format: "%.\(decimals)f%@", value(celsius), symbol)
+    }
+    /// A temperature difference, e.g. the 2°C heat-protection gap.
+    static func difference(_ celsius: Double) -> String {
+        fahrenheit ? String(format: "about %.0f°F", celsius * 9 / 5) : String(format: "%.0f°C", celsius)
+    }
+}
+
 @MainActor
 final class Model: ObservableObject {
     @Published var battery: BatterySnapshot?
@@ -50,6 +66,19 @@ final class Model: ObservableObject {
         default: NSApp?.appearance = nil
         }
     }
+    /// Simple shows the essentials only; Advanced is the full panel.
+    @Published var simple: Bool = UserDefaults.standard.bool(forKey: "simpleMode") {
+        didSet {
+            UserDefaults.standard.set(simple, forKey: "simpleMode")
+            if simple { selectedMetric = nil }
+        }
+    }
+    @Published var fahrenheit: Bool = TempUnit.fahrenheit {
+        didSet {
+            TempUnit.fahrenheit = fahrenheit
+            UserDefaults.standard.set(fahrenheit, forKey: "fahrenheit")
+        }
+    }
     @Published var live = LivePower()
     @Published var liveApps: [AppUse] = []
     @Published var onAC = false
@@ -61,14 +90,19 @@ final class Model: ObservableObject {
     private var appsBusy = false
 
     private var lastLocalEdit = Date.distantPast
+    #if DEBUG
+    private var debugPanel: NSPanel?
+    #endif
     private var timer: Timer?
     private var historyTimer: Timer?
+    private var updateTimer: Timer?
 
     init() {
         if let c = BKConfig.load() { config = c }
         refresh()
         loadHistory()
-        // Every 2 s while the panel is open; every 20 s (menu bar % only) when it's closed.
+        // Battery readings: every 2 s while the panel is open; every 20 s (menu bar % only) when
+        // it's closed. Per-app power is costlier to measure: every 20 s, and only while open.
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.timerTick() }
         }
@@ -76,7 +110,32 @@ final class Model: ObservableObject {
             Task { @MainActor in self?.loadHistory() }
         }
         watchPowerSource()
+        // Look for a new release shortly after launch, then every 6 hours.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.checkForUpdate() }
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkForUpdate() }
+        }
         DispatchQueue.main.async { [weak self] in self?.applyAppearance() }
+        #if DEBUG
+        // Development builds can show the panel in a plain floating window (BK_OPEN_PANEL=1) for visual checks.
+        if ProcessInfo.processInfo.environment["BK_OPEN_PANEL"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [self] in
+                let host = NSHostingView(rootView: ContentView().environmentObject(self))
+                let size = host.fittingSize
+                let screen = NSScreen.main?.visibleFrame ?? .zero
+                let panel = NSPanel(contentRect: NSRect(x: screen.maxX - size.width - 12, y: screen.maxY - size.height - 6,
+                                                        width: size.width, height: size.height),
+                                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+                panel.isOpaque = false
+                panel.backgroundColor = .clear
+                panel.level = .floating
+                panel.contentView = host
+                panel.orderFrontRegardless()
+                debugPanel = panel
+                FileHandle.standardError.write("debug panel \(panel.frame) visible=\(panel.isVisible) size=\(size)\n".data(using: .utf8)!)
+            }
+        }
+        #endif
     }
 
     /// macOS calls this the moment a charger is connected or removed.
@@ -113,7 +172,7 @@ final class Model: ObservableObject {
         ticks += 1
         if visible {
             refresh()
-            if Date().timeIntervalSince(lastApps) >= 5 { sampleApps() }
+            if Date().timeIntervalSince(lastApps) >= 20 { sampleApps() }
         } else if ticks % 10 == 0 {
             refresh()
         }
@@ -223,6 +282,37 @@ final class Model: ObservableObject {
 
     var mode: String { daemonAlive ? (status?.mode ?? "") : "Service offline" }
 
+    /// True when the only way this Mac can stop charging is to switch to battery power.
+    var cutOnly: Bool {
+        guard daemonAlive, let s = status else { return false }
+        return !s.canInhibit && s.canCutAdapter
+    }
+
+    /// Cut-only Macs: a heat pause stops draining the battery at this level.
+    var heatFloor: Int {
+        let limit = (config.enabled && !config.topUp) ? config.limit : 100
+        return max(20, limit - 20)
+    }
+
+    /// The line under the status. Rebuilt here when it carries a temperature, so it follows the °C/°F setting.
+    var detail: String {
+        guard daemonAlive, let s = status else { return "" }
+        if s.mode.hasPrefix("Paused"), let t = temperature {
+            if cutOnly { return "\(TempUnit.text(t)) · on battery while it cools, down to \(heatFloor)% at most" }
+            return "\(TempUnit.text(t)) · resumes below \(TempUnit.text(config.maxTempC - 2, decimals: 0))"
+        }
+        return s.detail
+    }
+
+    /// Short name of the control method for the footer; the full name is in Settings.
+    var shortMethod: String {
+        guard daemonAlive, let s = status else { return "Service off" }
+        if s.method.hasPrefix("Charge inhibit") { return "Charge inhibit" }
+        if s.method.hasPrefix("Firmware") { return "Firmware limit" }
+        if s.method.hasPrefix("Adapter") { return "Adapter cutoff" }
+        return "Monitoring"
+    }
+
     var stateColor: Color {
         let m = mode
         if !daemonAlive { return .red }
@@ -265,16 +355,15 @@ final class Model: ObservableObject {
         }
     }
 
+    /// When a charge to 100% last finished (recorded by the service, not when the button was pressed).
     var lastCalibrated: Date? {
-        let t = UserDefaults.standard.double(forKey: "lastCalibrated")
-        return t > 0 ? Date(timeIntervalSince1970: t) : nil
+        guard let t = config.lastFullCharge, t > 0 else { return nil }
+        return Date(timeIntervalSince1970: t)
     }
 
     /// Calibration = one full charge to 100%, then back to the limit.
     func calibrate() {
-        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "lastCalibrated")
         update { $0.topUp = true }
-        objectWillChange.send()
     }
 
     func diagnostics() -> String {
@@ -324,14 +413,49 @@ extension Model {
         let api = URL(string: "https://api.github.com/repos/preston100/BatteryKit/releases/latest")!
         var req = URLRequest(url: api, timeoutInterval: 10)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, error in
+        updateCheckFailed = false
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             let tag = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["tag_name"] as? String
             DispatchQueue.main.async {
-                // No releases published yet counts as "up to date".
-                self?.latestVersion = tag ?? (error == nil ? bkVersion : nil)
-                self?.updateCheckFailed = (tag == nil && error != nil)
+                if code == 200, let tag {
+                    self?.latestVersion = tag
+                } else if code == 404 {
+                    self?.latestVersion = bkVersion      // no releases published yet: nothing newer
+                } else {
+                    // Offline, rate-limited or an unexpected answer: say so instead of waiting forever.
+                    self?.latestVersion = nil
+                    self?.updateCheckFailed = true
+                }
             }
         }.resume()
+    }
+
+    /// Downloads the latest release from GitHub and runs its installer in a Terminal window,
+    /// where the user can see every step and types their password for the background service.
+    func installUpdate() {
+        guard let tag = latestVersion, updateAvailable,
+              tag.range(of: #"^[vV]?[0-9]+(\.[0-9]+)*$"#, options: .regularExpression) != nil else { return }
+        let script = """
+        #!/bin/bash
+        # BatteryKit updater: downloads release \(tag) from GitHub and runs its installer.
+        set -euo pipefail
+        DIR="$(mktemp -d)"
+        echo "Downloading BatteryKit \(tag)…"
+        curl -fsSL "https://github.com/preston100/BatteryKit/archive/refs/tags/\(tag).tar.gz" | tar -xz -C "$DIR"
+        cd "$DIR"/BatteryKit-*
+        bash install.sh
+        echo
+        echo "BatteryKit is updated. You can close this window."
+        """
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("BatteryKit Update.command")
+        do {
+            try script.write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            NSWorkspace.shared.open(url)
+        } catch {
+            NSWorkspace.shared.open(bkRepoURL.appendingPathComponent("releases/latest"))
+        }
     }
 
     /// Removes everything BatteryKit installed and hands charging back to macOS.
@@ -435,7 +559,7 @@ enum Metric: String, CaseIterable, Identifiable {
     var minSpan: Double {
         switch self {
         case .health: return 1
-        case .temperature: return 2
+        case .temperature: return TempUnit.fahrenheit ? 4 : 2
         case .charging, .using, .apps: return 1
         case .cycles: return 1
         case .voltage: return 0.1
@@ -446,7 +570,7 @@ enum Metric: String, CaseIterable, Identifiable {
     func value(_ s: HistorySample) -> Double? {
         switch self {
         case .health: return s.health
-        case .temperature: return s.temp > 0 ? s.temp : nil
+        case .temperature: return s.temp > 0 ? TempUnit.value(s.temp) : nil
         case .charging: return s.inW
         case .using: return s.loadW ?? (s.watts < 0 ? -s.watts : nil)
         case .apps: return s.apps.first?.watts
@@ -459,7 +583,7 @@ enum Metric: String, CaseIterable, Identifiable {
     func format(_ v: Double) -> String {
         switch self {
         case .health: return String(format: "%.1f%%", v)
-        case .temperature: return String(format: "%.1f°C", v)
+        case .temperature: return String(format: "%.1f%@", v, TempUnit.symbol)
         case .charging, .using, .apps: return String(format: "%.1f W", v)
         case .cycles: return String(format: "%.0f", v)
         case .voltage: return String(format: "%.2f V", v)
@@ -503,7 +627,7 @@ extension Model {
         case .health:
             return (health.map { String(format: "%.0f%%", $0) } ?? "—", "Health")
         case .temperature:
-            return (temperature.map { String(format: "%.1f°", $0) } ?? "—", "Temperature")
+            return (temperature.map { String(format: "%.1f°", TempUnit.value($0)) } ?? "—", "Temperature")
         case .charging:
             if daemonAlive, status?.adapterEnabled == false { return ("0 W", "Charger paused") }
             guard pluggedIn else { return ("—", "Unplugged") }

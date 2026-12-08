@@ -40,34 +40,22 @@ struct ContentView: View {
             default: Color.clear
             }
 
-            VStack(spacing: 10) {
-                HeaderView()
-                if let b = m.banner {
-                    BannerView(text: b.text, color: b.color)
-                }
-                LimitModule()
-                HeatModule()
-                if m.showWelcome {
-                    WelcomePanel()
-                        .transition(.scale(scale: 0.96).combined(with: .opacity))
-                } else if m.showSettings {
-                    SettingsPanel()
-                        .transition(.scale(scale: 0.96).combined(with: .opacity))
-                } else if let metric = m.selectedMetric {
-                    MetricDetail(metric: metric)
-                        .transition(.scale(scale: 0.96).combined(with: .opacity))
-                } else {
-                    StatsGrid()
-                        .transition(.scale(scale: 0.96).combined(with: .opacity))
-                }
-                FooterView()
+            // On the glass themes, one container for every glass shape, so they are lit and
+            // blended as one surface. Dark and Light have solid panels and don't need one.
+            if m.theme == .glass || m.theme == .color {
+                GlassEffectContainer(spacing: 4) { PanelStack() }
+            } else {
+                PanelStack()
             }
-            .padding(14)
         }
         .frame(width: 420)
+        // Liquid Glass: the menu bar window's own backdrop is removed, so each module is real
+        // glass over whatever is behind the panel, the way Control Center's modules are.
+        .background(WindowBackdrop(clear: m.theme == .glass))
         .animation(.smooth(duration: 0.3), value: m.selectedMetric)
         .animation(.smooth(duration: 0.3), value: m.showSettings)
         .animation(.smooth(duration: 0.3), value: m.showWelcome)
+        .animation(.smooth(duration: 0.3), value: m.simple)
         .environment(\.colorScheme, m.theme.scheme ?? m.systemScheme)
         // Explicit text colour: black on Light, white on Dark (secondary text follows automatically).
         .foregroundStyle(m.theme == .light ? Color.black : (m.theme == .dark ? Color.white : Color.primary))
@@ -76,6 +64,111 @@ struct ContentView: View {
             m.setVisible(true)
         }
         .onDisappear { m.setVisible(false) }
+    }
+}
+
+/// Everything in the panel, top to bottom.
+struct PanelStack: View {
+    @EnvironmentObject var m: Model
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HeaderView()
+            if let b = m.banner {
+                BannerView(text: b.text, color: b.color)
+            }
+            if m.updateAvailable, let v = m.latestVersion {
+                UpdateBanner(version: v)
+            }
+            if m.simple {
+                SimpleLimitModule()
+            } else {
+                LimitModule()
+                HeatModule()
+            }
+            if m.showWelcome {
+                WelcomePanel()
+                    .transition(.scale(scale: 0.96).combined(with: .opacity))
+            } else if m.showSettings {
+                SettingsPanel()
+                    .transition(.scale(scale: 0.96).combined(with: .opacity))
+            } else if m.simple {
+                SimpleStats()
+                    .transition(.scale(scale: 0.96).combined(with: .opacity))
+            } else if let metric = m.selectedMetric {
+                MetricDetail(metric: metric)
+                    .transition(.scale(scale: 0.96).combined(with: .opacity))
+            } else {
+                StatsGrid()
+                    .transition(.scale(scale: 0.96).combined(with: .opacity))
+            }
+            FooterView()
+        }
+        .padding(14)
+    }
+}
+
+/// Shows or removes the backdrop that the menu bar window draws behind the panel.
+/// With it gone, glass panels sample the desktop instead of a flat grey sheet.
+struct WindowBackdrop: NSViewRepresentable {
+    let clear: Bool
+
+    final class Probe: NSView {
+        var clear = false { didSet { apply() } }
+        private var hiddenBackdrops: [NSView] = []
+        private var original: (opaque: Bool, color: NSColor?)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            apply()
+            // The window finishes building its chrome after the content is attached.
+            DispatchQueue.main.async { [weak self] in self?.apply() }
+        }
+
+        func apply() {
+            guard let window else { return }
+            for v in hiddenBackdrops { v.isHidden = false }
+            hiddenBackdrops = []
+            // Remember how the window was set up, and put exactly that back for the other themes.
+            if original == nil { original = (window.isOpaque, window.backgroundColor) }
+            window.isOpaque = clear ? false : (original?.opaque ?? window.isOpaque)
+            window.backgroundColor = clear ? .clear : (original?.color ?? window.backgroundColor)
+            guard clear, let root = window.contentView?.superview ?? window.contentView else { return }
+            hideBackdrops(in: root)
+            window.invalidateShadow()
+            #if DEBUG
+            dump(root, 0)
+            #endif
+        }
+
+        /// Hides material / glass backdrop views that are not part of our own content.
+        private func hideBackdrops(in view: NSView) {
+            for sub in view.subviews {
+                if isDescendant(of: sub) || sub === self {
+                    hideBackdrops(in: sub)      // on the path to our content: look at its siblings
+                    continue
+                }
+                let name = String(describing: type(of: sub))
+                let isBackdrop = sub is NSVisualEffectView || name.contains("GlassEffect")
+                    || name.contains("Backdrop") || name.contains("BackgroundView")
+                if isBackdrop && !sub.isHidden {
+                    sub.isHidden = true
+                    hiddenBackdrops.append(sub)
+                }
+            }
+        }
+
+        #if DEBUG
+        private func dump(_ v: NSView, _ depth: Int) {
+            FileHandle.standardError.write("\(String(repeating: "  ", count: depth))\(type(of: v)) hidden=\(v.isHidden) frame=\(v.frame)\n".data(using: .utf8)!)
+            if depth < 6 { for s in v.subviews { dump(s, depth + 1) } }
+        }
+        #endif
+    }
+
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) {
+        if view.clear != clear { view.clear = clear }
     }
 }
 
@@ -102,40 +195,74 @@ func glass(_ tint: Color?, strength: Double = 0.16) -> Glass {
 }
 
 /// Every panel goes through this so the Appearance setting restyles the whole app.
+/// `inner` marks a panel that sits on top of another one: glass must not be stacked on glass
+/// (it has nothing to refract), so on the glass themes it becomes a soft fill instead.
 struct PanelStyle<S: Shape>: ViewModifier {
     @EnvironmentObject var m: Model
     let shape: S
     let tint: Color?
     let strength: Double
     let interactive: Bool
+    let inner: Bool
 
     @ViewBuilder
     func body(content: Content) -> some View {
         switch m.theme {
         case .color:
-            let g = glass(tint, strength: strength)
-            content.glassEffect(interactive ? g.interactive() : g, in: shape)
+            if inner {
+                content.background((tint ?? Color.primary).opacity(tint == nil ? 0.08 : strength), in: shape)
+            } else {
+                let g = glass(tint, strength: strength)
+                content.glassEffect(interactive ? g.interactive() : g, in: shape)
+            }
         case .glass:
-            content.glassEffect(interactive ? Glass.clear.interactive() : Glass.clear, in: shape)
+            // Apple's own Liquid Glass, untinted: colour comes only from what is behind it.
+            if inner {
+                content
+                    .background(Color.primary.opacity(0.08), in: shape)
+                    .overlay(shape.stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
+            } else {
+                content.glassEffect(interactive ? Glass.regular.interactive() : Glass.regular, in: shape)
+            }
         case .dark:
             // Solid black panels, white text. Not see-through.
             content
-                .background(Color(white: 0.1), in: shape)
+                .background(Color(white: inner ? 0.17 : 0.1), in: shape)
                 .overlay(shape.stroke(Color.white.opacity(0.1), lineWidth: 1))
         case .light:
             // Solid white panels, black text. Not see-through.
             content
-                .background(Color.white, in: shape)
+                .background(inner ? Color(white: 0.94) : Color.white, in: shape)
                 .overlay(shape.stroke(Color.black.opacity(0.08), lineWidth: 1))
-                .shadow(color: Color.black.opacity(0.06), radius: 4, y: 1)
+                .shadow(color: Color.black.opacity(inner ? 0 : 0.06), radius: 4, y: 1)
         }
     }
 }
 
 extension View {
     func panel<S: Shape>(_ shape: S, tint: Color? = nil, strength: Double = 0.16,
-                         interactive: Bool = false) -> some View {
-        modifier(PanelStyle(shape: shape, tint: tint, strength: strength, interactive: interactive))
+                         interactive: Bool = false, inner: Bool = false) -> some View {
+        modifier(PanelStyle(shape: shape, tint: tint, strength: strength, interactive: interactive, inner: inner))
+    }
+
+    /// Buttons inside a panel: glass buttons on the solid themes, bordered ones on glass panels.
+    func panelButton(prominent: Bool = false) -> some View {
+        modifier(PanelButtonStyle(prominent: prominent))
+    }
+}
+
+struct PanelButtonStyle: ViewModifier {
+    @EnvironmentObject var m: Model
+    let prominent: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        switch (m.theme == .glass || m.theme == .color, prominent) {
+        case (true, true): content.buttonStyle(.borderedProminent)
+        case (true, false): content.buttonStyle(.bordered)
+        case (false, true): content.buttonStyle(.glassProminent)
+        case (false, false): content.buttonStyle(.glass)
+        }
     }
 }
 
@@ -184,7 +311,7 @@ struct Pill: View {
             .labelStyle(.titleAndIcon)
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
-            .panel(.capsule, tint: tint, strength: 0.25)
+            .panel(.capsule, tint: tint == .clear ? nil : tint, strength: 0.25, inner: true)
     }
 }
 
@@ -204,6 +331,33 @@ struct BannerView: View {
         }
         .padding(12)
         .panel(.rect(cornerRadius: 18), tint: color, strength: 0.25)
+    }
+}
+
+/// Appears on its own when a newer release is on GitHub.
+struct UpdateBanner: View {
+    @EnvironmentObject var m: Model
+    let version: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle.fill")
+                .foregroundStyle(.blue)
+                .font(.system(size: 17, weight: .semibold))
+            VStack(alignment: .leading, spacing: 1) {
+                Text("BatteryKit \(version) is available").font(.callout.weight(.medium))
+                Text("You have \(bkVersion). Updating opens Terminal and asks for your password.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            Button("Update") { m.installUpdate() }
+                .panelButton(prominent: true)
+                .tint(.blue)
+        }
+        .padding(12)
+        .panel(.rect(cornerRadius: 18), tint: .blue, strength: 0.2)
     }
 }
 
@@ -249,6 +403,8 @@ struct BatteryRing: View {
         }
         .frame(width: 102, height: 102)
         .animation(.smooth(duration: 0.5), value: percent)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(limit.map { "Battery \(percent) percent, limit \($0) percent" } ?? "Battery \(percent) percent")
     }
 }
 
@@ -267,8 +423,8 @@ struct HeaderView: View {
                 Text(m.mode.isEmpty ? "Waiting for service…" : m.mode)
                     .font(.system(.title3, design: .rounded).weight(.semibold))
                     .foregroundStyle(m.stateColor)
-                if let d = m.status?.detail, !d.isEmpty, m.daemonAlive {
-                    Text(d)
+                if !m.detail.isEmpty {
+                    Text(m.detail)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -306,6 +462,7 @@ struct LimitModule: View {
                     .toggleStyle(.switch)
                     .labelsHidden()
                     .tint(.green)
+                    .accessibilityLabel("Charge limit")
             }
 
             HStack(alignment: .firstTextBaseline) {
@@ -332,6 +489,12 @@ struct LimitModule: View {
                    })
                 .tint(.green)
                 .disabled(!m.config.enabled)
+                .accessibilityLabel("Charge limit")
+                .accessibilityValue("\(shownLimit) percent")
+
+            if m.cutOnly && m.config.enabled && m.config.limit < 100 {
+                CutOnlyNote()
+            }
 
             HStack(spacing: 6) {
                 ForEach([60, 70, 80, 90, 100], id: \.self) { v in
@@ -353,11 +516,11 @@ struct LimitModule: View {
                 Spacer()
                 if m.config.topUp {
                     Button("Cancel") { m.update { $0.topUp = false } }
-                        .buttonStyle(.glassProminent)
+                        .panelButton(prominent: true)
                         .tint(.orange)
                 } else {
                     Button("Start") { m.update { $0.topUp = true } }
-                        .buttonStyle(.glass)
+                        .panelButton()
                 }
             }
             .disabled(!m.config.enabled)
@@ -380,6 +543,7 @@ struct LimitModule: View {
                     .labelsHidden()
                     .controlSize(.small)
                     .tint(.purple)
+                    .accessibilityLabel("Drain to limit")
             }
             .disabled(!(m.status?.canCutAdapter ?? false) || !m.config.enabled)
         }
@@ -396,9 +560,11 @@ struct LimitModule: View {
                 .frame(maxWidth: .infinity)
         }
         if m.config.limit == v {
-            button.buttonStyle(.glassProminent).tint(.green)
+            button.panelButton(prominent: true).tint(.green)
+                .accessibilityLabel("Limit \(v) percent, selected")
         } else {
-            button.buttonStyle(.glass)
+            button.panelButton()
+                .accessibilityLabel("Limit \(v) percent")
         }
     }
 }
@@ -416,21 +582,29 @@ struct HeatModule: View {
                     .toggleStyle(.switch)
                     .labelsHidden()
                     .tint(.orange)
+                    .accessibilityLabel("Heat protection")
             }
 
             HStack {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Pause charging above").font(.callout.weight(.medium))
-                    Text("Resumes 2°C below the limit").font(.caption).foregroundStyle(.secondary)
+                    Text(m.cutOnly
+                         ? "Runs on battery while it cools, down to \(m.heatFloor)% at most"
+                         : "Resumes \(TempUnit.difference(2)) below the limit")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 Stepper(value: Binding(get: { m.config.maxTempC },
                                        set: { v in m.update { $0.maxTempC = v } }),
                         in: 30...45, step: 1) {
-                    Text("\(Int(m.config.maxTempC))°C")
+                    Text(TempUnit.text(m.config.maxTempC, decimals: 0))
                         .font(.system(.title3, design: .rounded).weight(.semibold))
                         .monospacedDigit()
                 }
+                .accessibilityLabel("Pause charging above")
+                .accessibilityValue(TempUnit.text(m.config.maxTempC, decimals: 0))
             }
             .disabled(!m.config.heatProtection)
 
@@ -438,6 +612,17 @@ struct HeatModule: View {
                 TemperatureBar(temp: t, limit: m.config.maxTempC)
             }
         }
+    }
+}
+
+/// Shown where the limit can only be held by switching to battery power.
+struct CutOnlyNote: View {
+    var body: some View {
+        Label("This macOS only lets BatteryKit hold a limit by switching to battery for a few percent at a time, so the screen may dim and the charging sound may play.",
+              systemImage: "info.circle")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -466,10 +651,106 @@ struct TemperatureBar: View {
                 }
             }
             .frame(height: 8)
-            Text(String(format: "Battery is %.1f°C right now", temp))
+            .accessibilityHidden(true)
+            Text("Battery is \(TempUnit.text(temp)) right now")
                 .font(.caption)
                 .foregroundStyle(temp >= limit ? Color.orange : Color.secondary)
         }
+    }
+}
+
+// MARK: - Simple mode
+
+/// The essentials: limiter on/off, a few limits to pick from, and one full charge.
+struct SimpleLimitModule: View {
+    @EnvironmentObject var m: Model
+
+    var body: some View {
+        Module(tint: .green) {
+            ModuleHeader(title: "Charge Limit", symbol: "battery.75percent", tint: .green) {
+                Toggle("", isOn: Binding(get: { m.config.enabled },
+                                         set: { v in m.update { $0.enabled = v } }))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .tint(.green)
+                    .accessibilityLabel("Charge limit")
+            }
+
+            HStack(spacing: 6) {
+                ForEach([70, 80, 90, 100], id: \.self) { v in
+                    let button = Button {
+                        m.update { $0.limit = v }
+                    } label: {
+                        Text("\(v)%")
+                            .font(.system(.body, design: .rounded).weight(.semibold))
+                            .monospacedDigit()
+                            .frame(maxWidth: .infinity)
+                    }
+                    .controlSize(.large)
+                    if m.config.limit == v {
+                        button.panelButton(prominent: true).tint(.green)
+                            .accessibilityLabel("Limit \(v) percent, selected")
+                    } else {
+                        button.panelButton()
+                            .accessibilityLabel("Limit \(v) percent")
+                    }
+                }
+            }
+            .disabled(!m.config.enabled)
+
+            if ![70, 80, 90, 100].contains(m.config.limit) && m.config.enabled {
+                Text("Limit is \(m.config.limit)% (set in Advanced)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Charge to 100% once").font(.callout.weight(.medium))
+                    Text("Then goes back to \(m.config.limit)%").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if m.config.topUp {
+                    Button("Cancel") { m.update { $0.topUp = false } }
+                        .panelButton(prominent: true)
+                        .tint(.orange)
+                } else {
+                    Button("Start") { m.update { $0.topUp = true } }
+                        .panelButton()
+                }
+            }
+            .disabled(!m.config.enabled)
+        }
+    }
+}
+
+/// Three numbers, no charts.
+struct SimpleStats: View {
+    @EnvironmentObject var m: Model
+
+    var body: some View {
+        HStack(spacing: 0) {
+            stat(.health)
+            Divider().frame(height: 28).opacity(0.5)
+            stat(.cycles)
+            Divider().frame(height: 28).opacity(0.5)
+            stat(.temperature)
+        }
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity)
+        .panel(.rect(cornerRadius: 22))
+    }
+
+    private func stat(_ metric: Metric) -> some View {
+        let t = m.tileText(for: metric)
+        return VStack(spacing: 2) {
+            Text(t.value)
+                .font(.system(.title3, design: .rounded).weight(.semibold))
+                .monospacedDigit()
+            Text(t.caption).font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -508,6 +789,7 @@ struct StatTile: View {
         }
         .buttonStyle(.plain)
         .help("Show \(metric.title.lowercased()) history")
+        .accessibilityLabel("\(caption): \(value). Show history")
     }
 }
 
@@ -574,6 +856,7 @@ struct MetricDetail: View {
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("Close")
             }
 
             if metric == .apps {
@@ -744,7 +1027,7 @@ struct SelectionReadout: View {
                             m.chartPinned = false
                             m.chartSelection = nil
                         }
-                        .buttonStyle(.glass)
+                        .panelButton()
                         .controlSize(.small)
                     }
                 }
@@ -900,7 +1183,7 @@ struct FooterView: View {
                     .fill(m.daemonAlive ? Color.green : Color.red)
                     .frame(width: 7, height: 7)
                     .shadow(color: (m.daemonAlive ? Color.green : Color.red).opacity(0.6), radius: 3)
-                Text(m.daemonAlive ? (m.status?.method ?? "") : "Service not running")
+                Text(m.shortMethod)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -909,9 +1192,12 @@ struct FooterView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
             .panel(.capsule)
+            .help(m.daemonAlive ? (m.status?.method ?? "") : "The background service is not running")
+            .accessibilityElement(children: .combine)
 
             Spacer(minLength: 4)
 
+            ModePicker()
             ThemePicker()
 
             Button {
@@ -927,7 +1213,46 @@ struct FooterView: View {
             .buttonStyle(.plain)
             .contentShape(Circle())
             .help("Settings")
+            .accessibilityLabel("Settings")
         }
+    }
+}
+
+/// One round button of the footer switches.
+struct SwitchDot: View {
+    let symbol: String
+    let title: String
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(selected ? Color.white : Color.primary.opacity(0.75))
+                .frame(width: 28, height: 28)
+                .background(Circle().fill(selected ? Color.accentColor : Color.clear))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// Simple / Advanced switch.
+struct ModePicker: View {
+    @EnvironmentObject var m: Model
+
+    var body: some View {
+        HStack(spacing: 2) {
+            SwitchDot(symbol: "rectangle.grid.1x2.fill", title: "Simple", selected: m.simple) { m.simple = true }
+            SwitchDot(symbol: "square.grid.3x3.fill", title: "Advanced", selected: !m.simple) { m.simple = false }
+        }
+        .padding(4)
+        .panel(.capsule)
+        .animation(.snappy(duration: 0.2), value: m.simple)
     }
 }
 
@@ -938,18 +1263,7 @@ struct ThemePicker: View {
     var body: some View {
         HStack(spacing: 2) {
             ForEach(AppTheme.allCases) { t in
-                Button {
-                    m.theme = t
-                } label: {
-                    Image(systemName: t.symbol)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(m.theme == t ? Color.white : Color.primary.opacity(0.75))
-                        .frame(width: 28, height: 28)
-                        .background(Circle().fill(m.theme == t ? Color.accentColor : Color.clear))
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help(t.title)
+                SwitchDot(symbol: t.symbol, title: t.title, selected: m.theme == t) { m.theme = t }
             }
         }
         .padding(4)
@@ -979,6 +1293,7 @@ struct WelcomePanel: View {
                                              : "Starting the background service…",
                         detail: m.daemonAlive
                             ? (canControl ? "Method: \(method). Your limit stays on through restarts and sleep."
+                                            + (m.cutOnly ? " This macOS only allows holding the limit by switching to battery for a few percent at a time." : "")
                                           : "You'll still get all the battery stats. For a limit, use Apple's Charge Limit in System Settings.")
                             : "This takes a few seconds after installing.",
                         ok: m.daemonAlive && canControl)
@@ -992,7 +1307,7 @@ struct WelcomePanel: View {
             } label: {
                 Label("Open Battery Settings", systemImage: "gear").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.glass)
+            .panelButton()
 
             WelcomeStep(number: 3,
                         title: "Pick your limit",
@@ -1004,7 +1319,7 @@ struct WelcomePanel: View {
             } label: {
                 Text("Get Started").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.glassProminent)
+            .panelButton(prominent: true)
             .tint(.green)
             .controlSize(.large)
         }
@@ -1064,6 +1379,7 @@ struct SettingsPanel: View {
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("Close")
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -1073,6 +1389,31 @@ struct SettingsPanel: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .accessibilityLabel("Appearance")
+            }
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Panel").font(.subheadline.weight(.semibold))
+                    Picker("", selection: $m.simple) {
+                        Text("Simple").tag(true)
+                        Text("Advanced").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .accessibilityLabel("Panel")
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Temperature").font(.subheadline.weight(.semibold))
+                    Picker("", selection: $m.fahrenheit) {
+                        Text("°C").tag(false)
+                        Text("°F").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 110)
+                    .accessibilityLabel("Temperature unit")
+                }
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -1083,6 +1424,13 @@ struct SettingsPanel: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .accessibilityLabel("Recharge gap")
+                if m.status?.method.hasPrefix("Firmware") == true {
+                    Text("Not used on this Mac: its firmware holds the limit and picks the recharge point itself.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -1098,14 +1446,14 @@ struct SettingsPanel: View {
                             .foregroundStyle(.green)
                         Spacer()
                         Button("Cancel") { m.update { $0.topUp = false } }
-                            .buttonStyle(.glass)
+                            .panelButton()
                     } else {
-                        Text(m.lastCalibrated.map { "Last: \($0.formatted(date: .abbreviated, time: .omitted))" } ?? "Never calibrated")
+                        Text(m.lastCalibrated.map { "Last full charge: \($0.formatted(date: .abbreviated, time: .omitted))" } ?? "No full charge recorded yet")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button("Calibrate") { m.calibrate() }
-                            .buttonStyle(.glassProminent)
+                            .panelButton(prominent: true)
                             .tint(.green)
                             .disabled(!m.config.enabled)
                     }
@@ -1121,14 +1469,14 @@ struct SettingsPanel: View {
                     NSPasteboard.general.setString(m.diagnostics(), forType: .string)
                 } label: { Text("Copy Diagnostics").frame(maxWidth: .infinity) }
             }
-            .buttonStyle(.glass)
+            .panelButton()
 
             Button {
                 NSApp.terminate(nil)
             } label: {
                 Text("Quit menu bar app (limit stays on)").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.glass)
+            .panelButton()
 
             HStack(spacing: 8) {
                 Image(systemName: m.updateAvailable ? "arrow.down.circle.fill" : "checkmark.seal.fill")
@@ -1146,12 +1494,10 @@ struct SettingsPanel: View {
                 }
                 .font(.callout)
                 Spacer()
-                Button(m.updateAvailable ? "Get Update" : "GitHub") {
-                    NSWorkspace.shared.open(m.updateAvailable
-                                            ? bkRepoURL.appendingPathComponent("releases/latest")
-                                            : bkRepoURL)
+                Button(m.updateAvailable ? "Update" : "GitHub") {
+                    if m.updateAvailable { m.installUpdate() } else { NSWorkspace.shared.open(bkRepoURL) }
                 }
-                .buttonStyle(.glass)
+                .panelButton()
             }
 
             Button(role: .destructive) {
@@ -1159,13 +1505,19 @@ struct SettingsPanel: View {
             } label: {
                 Text("Uninstall BatteryKit").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.glass)
+            .panelButton()
             .tint(.red)
 
-            Text("BatteryKit \(bkVersion) · free and open source")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .center)
+            VStack(spacing: 2) {
+                if m.daemonAlive, let method = m.status?.method {
+                    Text("Control method: \(method)")
+                }
+                Text("BatteryKit \(bkVersion) · free and open source · not affiliated with Apple")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)

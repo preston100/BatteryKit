@@ -1,5 +1,5 @@
 #!/bin/bash
-# Removes BatteryKit 2 and hands charging back to macOS.
+# Removes BatteryKit and hands charging back to macOS.
 set -uo pipefail
 UID_NUM="$(id -u)"
 SUPPORT="/Library/Application Support/BatteryKit"

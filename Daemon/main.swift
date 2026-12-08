@@ -5,6 +5,7 @@ import IOKit.ps
 
 // batterykitd — root LaunchDaemon that enforces BatteryKit's charge limit.
 // Starts at boot, restarts if it ever dies, re-applies its settings every 10 s.
+// The decision itself lives in Shared/Policy.swift; this file reads the hardware and applies it.
 
 func bklog(_ s: String) {
     let f = ISO8601DateFormatter()
@@ -12,7 +13,7 @@ func bklog(_ s: String) {
     fflush(stdout)
 }
 
-enum InhibitMethod { case chte, ch0c(alsoCH0B: Bool), none }
+enum InhibitMethod { case chte, ch0c(alsoCH0B: Bool), chls, none }
 enum CutMethod { case chie, ch0i, none }
 
 final class Controller {
@@ -23,8 +24,7 @@ final class Controller {
     var smcOpenError: String?
 
     var cfg = BKConfig()
-    var holding = false
-    var hot = false
+    var state = PolicyState()
     var adapterCutByUs = false
     var lastHistory: Double = 0
     var lastTrim: Double = 0
@@ -36,14 +36,34 @@ final class Controller {
     var scheduledWake: Date?
     var wasExternal = false
     var pluggedSince: Double = 0
+    var configFailures = 0
+
+    // Firmware charge limit (CHLS): what it held before we changed it, and whether it behaves.
+    var firmwareOriginal: [UInt8]?
+    var firmwareManaged = false
+    var firmwareRejected = false
+    var firmwareFights = 0
+    var firmwareTarget: Int?
+    var firmwareOvershoot = 0
 
     var hasInhibit: Bool { if case .none = inhibit { return false }; return true }
     var hasCut: Bool { if case .none = cut { return false }; return true }
+
+    var caps: PolicyCaps {
+        let stop: StopMethod
+        switch inhibit {
+        case .chte, .ch0c: stop = .inhibit
+        case .chls: stop = .nativeLimit
+        case .none: stop = .none
+        }
+        return PolicyCaps(stop: stop, canCut: hasCut)
+    }
 
     var methodName: String {
         switch inhibit {
         case .chte: return hasCut ? "Charge inhibit (CHTE) + adapter cutoff" : "Charge inhibit (CHTE)"
         case .ch0c: return hasCut ? "Charge inhibit (CH0C) + adapter cutoff" : "Charge inhibit (CH0C)"
+        case .chls: return hasCut ? "Firmware charge limit (CHLS) + adapter cutoff" : "Firmware charge limit (CHLS)"
         case .none:
             switch cut {
             case .chie: return "Adapter cutoff (CHIE)"
@@ -55,6 +75,7 @@ final class Controller {
 
     init() {
         do { smc = try SMC() } catch { smc = nil; smcOpenError = "\(error)" }
+        loadFirmwareOriginal()
         probe()
     }
 
@@ -70,7 +91,7 @@ final class Controller {
             return
         }
 
-        for k in ["CHTE", "CH0B", "CH0C", "CH0I", "CHIE", "CH0J"] {
+        for k in ["CHTE", "CH0B", "CH0C", "CHLS", "CHWA", "CH0I", "CHIE", "CH0J"] {
             if let info = smc.keyInfo(k) {
                 let val = (try? smc.read(k))?.hex ?? "unreadable"
                 keyReport[k] = "size \(info.size), type \(info.type), value \(val)"
@@ -92,10 +113,16 @@ final class Controller {
             }
         }
 
+        // Best first: a plain inhibit key, then the firmware's own limit (both keep the Mac on
+        // charger power, silently, like Apple's Charge Limit). Cutting the charger is the last resort.
         if writable("CHTE", size: 4) {
             inhibit = .chte
         } else if writable("CH0C", size: 1) {
             inhibit = .ch0c(alsoCH0B: writable("CH0B", size: 1))
+        } else if firmwareRejected {
+            keyReport["CHLS", default: ""] += " — not used (it did not hold the limit)"
+        } else if writable("CHLS", size: 2) {
+            inhibit = .chls
         }
         if writable("CHIE", size: 1) {
             cut = .chie
@@ -116,7 +143,7 @@ final class Controller {
         case .ch0c(let alsoB):
             try smc.ensure("CH0C", [allowed ? 0x00 : 0x02])
             if alsoB { try smc.ensure("CH0B", [allowed ? 0x00 : 0x02]) }
-        case .none:
+        case .chls, .none:
             break
         }
     }
@@ -130,9 +157,63 @@ final class Controller {
         }
     }
 
+    // MARK: Firmware charge limit (CHLS)
+    //
+    // CHLS is a 16-bit value: the low byte is the percentage charging stops at, bit 8 forces
+    // a discharge (never set here). The value from before BatteryKit touched it is kept on disk
+    // while BatteryKit is in charge, so it is put back even after a crash or an uninstall.
+
+    func loadFirmwareOriginal() {
+        guard let text = try? String(contentsOfFile: BKPaths.firmwareOriginal, encoding: .utf8) else { return }
+        let hex = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hex.count == 4, let v = UInt16(hex, radix: 16) else { return }
+        firmwareOriginal = [UInt8(v >> 8), UInt8(v & 0xff)]
+        firmwareManaged = true
+    }
+
+    /// nil hands the limit back to macOS (restores what was there before).
+    /// Returns true when the value had to be written.
+    @discardableResult
+    func setFirmwareLimit(_ limit: Int?) throws -> Bool {
+        guard let smc else { return false }
+        if let limit {
+            guard case .chls = inhibit else { return false }
+            if !firmwareManaged {
+                let cur = try smc.read("CHLS")
+                guard cur.count == 2 else { throw SMCError.sizeMismatch("CHLS", expected: 2, got: cur.count) }
+                firmwareOriginal = cur
+                try? cur.hex.write(toFile: BKPaths.firmwareOriginal, atomically: true, encoding: .utf8)
+                firmwareManaged = true
+            }
+            let flags = (firmwareOriginal?.count == 2 ? firmwareOriginal![1] : 0) & ~UInt8(0x01)
+            let pct = UInt8(min(100, max(Policy.minFirmwareLimit, limit)))
+            return try smc.ensure("CHLS", [pct, flags])
+        }
+        guard firmwareManaged else { return false }
+        var wrote = false
+        if let original = firmwareOriginal, smc.keyInfo("CHLS")?.size == original.count {
+            wrote = try smc.ensure("CHLS", original)
+        }
+        firmwareManaged = false
+        firmwareOriginal = nil
+        try? FileManager.default.removeItem(atPath: BKPaths.firmwareOriginal)
+        return wrote
+    }
+
+    /// The firmware limit turned out not to work on this Mac: go back to the other methods.
+    func rejectFirmwareLimit(_ why: String) {
+        bklog("Firmware charge limit (CHLS) dropped: \(why). Falling back.")
+        firmwareRejected = true
+        firmwareFights = 0
+        firmwareOvershoot = 0
+        _ = try? setFirmwareLimit(nil)
+        probe()
+    }
+
     func smcBatteryTemp() -> Double? { smc?.batteryTemp() }
 
-    /// Which apps use the most power (estimate), refreshed every 30 s for history.
+    /// Which apps use the most power (estimate). Sampled every 2 minutes for the history;
+    /// the menu bar app takes its own, faster samples while its panel is open.
     func sampleTopApps(systemLoadW: Double?) {
         guard !appsSampling else { return }
         appsSampling = true
@@ -149,27 +230,31 @@ final class Controller {
     func restoreNormal() {
         try? setCharging(true)
         try? setAdapter(true)
+        _ = try? setFirmwareLimit(nil)
         adapterCutByUs = false
     }
 
-    // Never sleep with the charger cut off, or the battery drains overnight.
     /// Sleep handling, so the limit holds overnight:
-    /// - If the charger is cut (holding at the limit), it stays cut while asleep.
-    ///   A sleeping Mac only uses ~1–2% overnight; below 20% it's reconnected to be safe.
+    /// - With an inhibit key or the firmware limit, the Mac stays on charger power and there
+    ///   is nothing to do.
+    /// - If the charger is cut (holding at the limit), it stays cut while asleep. Nothing can
+    ///   re-check the battery until the next wake, so at 30% or below it is reconnected first.
     /// - If it's still charging below the limit, schedule a wake for about when it
     ///   reaches the limit, so the service can stop charging instead of going to 100%.
     func prepareForSleep() {
         guard let b = BatterySnapshot.read() else { return }
 
-        if adapterCutByUs && b.percent <= 20 {
+        if adapterCutByUs && b.percent <= 30 {
             try? setAdapter(true)
             adapterCutByUs = false
-            bklog("Sleep: battery low, charger reconnected")
+            bklog("Sleep: battery at \(b.percent)%, charger reconnected")
         } else if adapterCutByUs {
             bklog("Sleep: keeping charger cut at \(b.percent)%")
         }
 
-        if cfg.enabled && !cfg.topUp && b.isCharging && b.percent < cfg.limit && b.amperageA > 0.05 {
+        if case .chls = inhibit { return }   // the firmware stops at the limit by itself
+        let limiting = cfg.enabled && !cfg.topUp && cfg.limit < 100
+        if limiting && b.isCharging && b.percent < cfg.limit && b.amperageA > 0.05 {
             let mAhNeeded = Double(cfg.limit - b.percent) / 100 * Double(max(b.maxCapacity, 3000))
             let minutes = min(240, max(5, mAhNeeded / (b.amperageA * 1000) * 60 * 0.9))
             let when = Date().addingTimeInterval(minutes * 60)
@@ -210,16 +295,28 @@ final class Controller {
 
     // MARK: Main loop
 
+    /// Reads the settings file. The app rewrites it in place, so a read can land in the
+    /// middle of a write: a failed read keeps the settings in memory and tries again next
+    /// time. Only a file that is missing, or still unreadable after 30 s, is written fresh.
+    func loadConfig() {
+        if let c = BKConfig.load() {
+            cfg = c
+            configFailures = 0
+            return
+        }
+        configFailures += 1
+        if !FileManager.default.fileExists(atPath: BKPaths.config) || configFailures >= 3 {
+            if configFailures >= 3 { bklog("Settings file unreadable, rewriting it") }
+            try? cfg.save()
+            ensurePermissions()
+            configFailures = 0
+        }
+    }
+
     func tick() {
         let now = Date().timeIntervalSince1970
         if !hasInhibit && !hasCut && now - lastProbe > 600 { probe() }
-
-        if let c = BKConfig.load() {
-            cfg = c
-        } else {
-            try? cfg.save()
-            ensurePermissions()
-        }
+        loadConfig()
 
         var st = BKStatus()
         st.updated = now
@@ -235,73 +332,52 @@ final class Controller {
             return
         }
 
-        if b.externalConnected && !wasExternal { pluggedSince = now }
+        let justPlugged = b.externalConnected && !wasExternal
+        if justPlugged { pluggedSince = now }
         let tempC = smcBatteryTemp() ?? (b.temperatureValid ? b.temperatureC : 0)
         st.batteryTempC = tempC > 0 ? tempC : nil
 
-        var allow = true
-        var adapterOn = true
-        var mode = ""
-        var detail = ""
-        let gap = hasInhibit ? cfg.sailingGap : max(3, cfg.sailingGap)
+        let caps = self.caps
+        let out = Policy.decide(cfg: cfg, caps: caps,
+                                input: PolicyInput(percent: b.percent, tempC: tempC,
+                                                   externalConnected: b.externalConnected,
+                                                   justPlugged: justPlugged,
+                                                   adapterCutByUs: adapterCutByUs,
+                                                   fullyCharged: b.fullyCharged),
+                                state: &state)
+        if out.topUpFinished {
+            cfg.topUp = false
+            cfg.lastFullCharge = now
+            try? cfg.save()
+            bklog("Charge to 100% finished")
+        }
         let pluggedIn = b.externalConnected || adapterCutByUs
 
-        if !hasInhibit && !hasCut {
-            mode = "Monitoring only"
-            detail = "This macOS version blocks charge control. Analytics still work."
-            holding = false; hot = false
-        } else if !cfg.enabled {
-            mode = "Limiter off"
-            detail = "Charging normally to 100%"
-            holding = false; hot = false
-        } else if cfg.topUp {
-            if b.percent >= 100 || b.fullyCharged {
-                cfg.topUp = false
-                try? cfg.save()
-                bklog("Top-up finished")
-            } else {
-                mode = "Topping up to 100%"
-                detail = "Goes back to the \(cfg.limit)% limit afterwards"
-                holding = false; hot = false
-            }
-        }
-
-        if (hasInhibit || hasCut) && cfg.enabled && !cfg.topUp {
-            if cfg.heatProtection && tempC > 0 {
-                if tempC >= cfg.maxTempC { hot = true }
-                else if tempC <= cfg.maxTempC - 2 { hot = false }
-            } else {
-                hot = false
-            }
-
-            // Plugging the charger in always charges up to the limit (the recharge gap
-            // only applies while it stays plugged in).
-            if b.externalConnected && !wasExternal && !adapterCutByUs { holding = false }
-
-            if b.percent >= cfg.limit { holding = true }
-            else if b.percent <= cfg.limit - gap { holding = false }
-
-            allow = !holding && !hot
-
-            if cfg.dischargeToLimit && hasCut && b.percent > cfg.limit && pluggedIn {
-                adapterOn = false
-            }
-            // Without an inhibit key, the only way to stop charging is to cut the charger.
-            if !allow && !hasInhibit && pluggedIn {
-                adapterOn = false
-            }
-        }
-
-        // Safety floor: never run the battery down below 10% on our own.
-        if b.percent <= 10 {
-            allow = true
-            adapterOn = true
-        }
-
         do {
-            try setCharging(allow)
-            try setAdapter(adapterOn)
-            adapterCutByUs = hasCut && !adapterOn
+            try setCharging(out.allowCharge)
+            try setAdapter(out.adapterOn)
+            adapterCutByUs = hasCut && !out.adapterOn
+            if caps.stop != .nativeLimit && firmwareManaged {
+                _ = try? setFirmwareLimit(nil)      // left over from a run where CHLS was in use
+            }
+            if caps.stop == .nativeLimit {
+                // Two ways the firmware limit can fail on a given macOS: something keeps
+                // resetting it, or it is accepted but charging runs past it anyway.
+                let rewrote = try setFirmwareLimit(out.firmwareLimit)
+                let sameTarget = out.firmwareLimit != nil && out.firmwareLimit == firmwareTarget
+                firmwareTarget = out.firmwareLimit
+                firmwareFights = (rewrote && sameTarget) ? firmwareFights + 1 : max(0, firmwareFights - 1)
+                if let fl = out.firmwareLimit, fl < 100, b.isCharging, b.percent >= fl + 3 {
+                    firmwareOvershoot += 1
+                } else {
+                    firmwareOvershoot = 0
+                }
+                if firmwareFights >= 12 {
+                    rejectFirmwareLimit("macOS keeps resetting it")
+                } else if firmwareOvershoot >= 6 {
+                    rejectFirmwareLimit("charging went past the limit")
+                }
+            }
             if lastError != nil { bklog("Recovered") }
             lastError = nil
         } catch {
@@ -309,42 +385,66 @@ final class Controller {
             lastError = "\(error)"
         }
 
-        if mode.isEmpty {
-            if !adapterOn && cfg.dischargeToLimit && b.percent > cfg.limit {
-                mode = "Draining to \(cfg.limit)%"
-                detail = "Charger disconnected in software, running on battery"
-            } else if !pluggedIn {
-                mode = "On battery"
-                detail = "Limit \(cfg.limit)%"
-            } else if hot {
-                mode = "Paused — battery hot"
-                detail = String(format: "%.1f°C · resumes below %.0f°C", tempC, cfg.maxTempC - 2)
-            } else if holding {
-                if hasInhibit {
-                    mode = "Holding at \(cfg.limit)%"
-                    detail = "Mac runs on charger power. Recharges below \(cfg.limit - gap)%"
-                } else {
-                    mode = "Sailing"
-                    detail = "On battery until \(cfg.limit - gap)%, then charges back to \(cfg.limit)%"
-                }
-            } else if b.isCharging {
-                mode = "Charging to \(cfg.limit)%"
-            } else if allow && adapterOn && b.externalConnected && b.percent < cfg.limit && b.percent < 99 {
-                if now - pluggedSince < 180 {
-                    mode = "Starting to charge…"
-                    detail = "macOS can take a minute or two to start charging after you plug in"
-                } else {
-                    mode = "Not charging"
-                    detail = "Check the charger (it needs enough watts) and that Optimized Battery Charging is off"
-                }
+        var mode = ""
+        var detail = ""
+        let limit = out.limit
+        if !caps.canControl {
+            mode = "Monitoring only"
+            detail = "This macOS version blocks charge control. Analytics still work."
+        } else if out.draining {
+            mode = "Draining to \(limit)%"
+            detail = "Charger disconnected in software, running on battery"
+        } else if !pluggedIn {
+            mode = "On battery"
+            detail = cfg.enabled ? "Limit \(cfg.limit)%" : "Limiter off"
+        } else if state.hot && !state.heatGaveUp {
+            mode = "Paused — battery hot"
+            if caps.stop == .none {
+                detail = String(format: "%.1f°C · on battery while it cools, down to %d%% at most", tempC, out.heatFloor)
             } else {
-                mode = "Plugged in"
-                detail = "Limit \(cfg.limit)%"
+                detail = String(format: "%.1f°C · resumes below %.0f°C", tempC, cfg.maxTempC - 2)
             }
+        } else if cfg.enabled && cfg.topUp {
+            mode = "Topping up to 100%"
+            detail = "Goes back to the \(cfg.limit)% limit afterwards"
+        } else if state.holding {
+            if caps.stop == .none {
+                mode = "Sailing"
+                detail = "On battery until \(limit - out.gap)%, then charges back to \(limit)%"
+            } else if caps.stop == .nativeLimit {
+                mode = "Holding at \(limit)%"
+                detail = "Mac runs on charger power, like Apple's own charge limit"
+            } else {
+                mode = "Holding at \(limit)%"
+                detail = "Mac runs on charger power. Recharges below \(limit - out.gap)%"
+            }
+        } else if b.isCharging {
+            mode = limit < 100 ? "Charging to \(limit)%" : "Charging"
+            if state.heatGaveUp {
+                detail = "Still warm, but charging so the battery doesn't run down further"
+            } else if !cfg.enabled {
+                detail = "Limiter off"
+            }
+        } else if !cfg.enabled {
+            mode = "Limiter off"
+            detail = "Charging normally to 100%"
+        } else if out.allowCharge && out.adapterOn && b.externalConnected && b.percent < limit && b.percent < 99 {
+            if now - pluggedSince < 180 {
+                mode = "Starting to charge…"
+                detail = "macOS can take a minute or two to start charging after you plug in"
+            } else {
+                mode = "Not charging"
+                detail = "Check the charger (it needs enough watts) and that Optimized Battery Charging is off"
+            }
+        } else {
+            mode = "Plugged in"
+            detail = limit < 100 ? "Limit \(limit)%" : "Fully charged"
         }
 
-        st.chargingAllowed = allow
-        st.adapterEnabled = adapterOn
+        st.method = methodName          // may have changed if the firmware limit was dropped
+        st.canInhibit = hasInhibit
+        st.chargingAllowed = out.allowCharge
+        st.adapterEnabled = out.adapterOn
         wasExternal = b.externalConnected
         st.mode = mode
         st.detail = detail
@@ -365,13 +465,15 @@ final class Controller {
             h.apps = topApps
             appendHistory(h)
         }
-        if now - lastAppsSample >= 30 {
+        // Sampled shortly before each history row, so the row carries fresh numbers.
+        if now - lastAppsSample >= 120 {
             lastAppsSample = now
             sampleTopApps(systemLoadW: b.systemLoadW)
         }
         if now - lastTrim >= 3600 {
             lastTrim = now
             trimHistory()
+            trimLog()
         }
     }
 
@@ -414,6 +516,20 @@ final class Controller {
         let text = kept.map { $0.csvLine }.joined(separator: "\n") + (kept.isEmpty ? "" : "\n")
         try? text.data(using: .utf8)?.write(to: URL(fileURLWithPath: BKPaths.history), options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: BKPaths.history)
+    }
+
+    /// Keeps the log from growing forever: past 512 KB, only the newest 128 KB stay.
+    /// The file is rewritten in place because launchd holds it open for appending.
+    func trimLog() {
+        let fm = FileManager.default
+        guard let size = (try? fm.attributesOfItem(atPath: BKPaths.log))?[.size] as? Int, size > 512 * 1024,
+              let data = fm.contents(atPath: BKPaths.log),
+              let h = FileHandle(forWritingAtPath: BKPaths.log) else { return }
+        var tail = data.suffix(128 * 1024)
+        if let nl = tail.firstIndex(of: 0x0A) { tail = tail.suffix(from: tail.index(after: nl)) }
+        h.truncateFile(atOffset: 0)
+        h.write(Data(tail))
+        h.closeFile()
     }
 }
 

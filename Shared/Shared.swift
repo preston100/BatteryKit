@@ -9,9 +9,11 @@ enum BKPaths {
     static let status = dir + "/status.json"
     static let history = dir + "/history.csv"
     static let log = "/Library/Logs/BatteryKit.log"
+    /// The firmware charge-limit value from before BatteryKit changed it (only while it is in charge of it).
+    static let firmwareOriginal = dir + "/firmware-limit-original"
 }
 
-let bkVersion = "2.9"
+let bkVersion = "3.0"
 
 // MARK: - Config (written by the app, read by the daemon)
 
@@ -23,6 +25,7 @@ struct BKConfig: Codable, Equatable {
     var maxTempC: Double = 35
     var topUp: Bool = false
     var dischargeToLimit: Bool = false
+    var lastFullCharge: Double? = nil    // epoch seconds; set by the service when a charge to 100% finishes
 
     init() {}
 
@@ -36,6 +39,7 @@ struct BKConfig: Codable, Equatable {
         maxTempC = try c.decodeIfPresent(Double.self, forKey: .maxTempC) ?? d.maxTempC
         topUp = try c.decodeIfPresent(Bool.self, forKey: .topUp) ?? d.topUp
         dischargeToLimit = try c.decodeIfPresent(Bool.self, forKey: .dischargeToLimit) ?? d.dischargeToLimit
+        lastFullCharge = try c.decodeIfPresent(Double.self, forKey: .lastFullCharge)
     }
 
     func sanitized() -> BKConfig {
@@ -162,7 +166,8 @@ struct BatterySnapshot {
     var fullyCharged: Bool = false
     var cycleCount: Int = 0
     var designCapacity: Int = 0     // mAh
-    var maxCapacity: Int = 0        // mAh (current full-charge capacity)
+    var maxCapacity: Int = 0        // mAh (current full-charge capacity, the figure macOS reports health from)
+    var rawMaxCapacity: Int = 0     // mAh (unsmoothed gauge reading)
     var currentCapacity: Int = 0    // mAh
     var temperatureC: Double = 0
     var voltageV: Double = 0
@@ -209,8 +214,12 @@ struct BatterySnapshot {
         s.fullyCharged = bool("FullyCharged")
         s.cycleCount = int("CycleCount") ?? 0
         s.designCapacity = int("DesignCapacity") ?? 0
-        let rawMax = int("AppleRawMaxCapacity", "NominalChargeCapacity", "FccComp1") ?? 0
-        s.maxCapacity = rawMax > 200 ? rawMax : 0   // values <= 200 are percentages, not mAh
+        // macOS's own "Maximum Capacity" is NominalChargeCapacity / DesignCapacity, a smoothed figure.
+        // The raw gauge reading moves with temperature and load, so it's only the fallback.
+        func mAh(_ v: Int?) -> Int { (v ?? 0) > 200 ? (v ?? 0) : 0 }   // values <= 200 are percentages, not mAh
+        s.rawMaxCapacity = mAh(int("AppleRawMaxCapacity", "FccComp1"))
+        let nominal = mAh(int("NominalChargeCapacity"))
+        s.maxCapacity = nominal > 0 ? nominal : s.rawMaxCapacity
         s.currentCapacity = int("AppleRawCurrentCapacity") ?? 0
 
         if let raw = int("Temperature", "VirtualTemperature") {

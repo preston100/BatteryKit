@@ -1,5 +1,5 @@
 #!/bin/bash
-# BatteryKit 2 installer — builds from source, removes the old BatteryKit,
+# BatteryKit installer — builds from source, removes the old BatteryKit,
 # installs the always-on background service and the menu bar app.
 # Run:  bash install.sh   (from inside the BatteryKit folder)
 set -euo pipefail
@@ -14,6 +14,9 @@ DAEMON_PLIST="/Library/LaunchDaemons/$DAEMON_LABEL.plist"
 AGENT_PLIST="$HOME/Library/LaunchAgents/$AGENT_LABEL.plist"
 APP="/Applications/BatteryKit.app"
 UID_NUM="$(id -u)"
+# The version lives in one place: Shared/Shared.swift.
+VERSION="$(sed -n 's/^let bkVersion = "\(.*\)"$/\1/p' Shared/Shared.swift)"
+[[ -n "$VERSION" ]] || { echo "Could not read the version from Shared/Shared.swift"; exit 1; }
 
 say()  { printf "\n\033[1m▸ %s\033[0m\n" "$*"; }
 fail() { printf "\n\033[31m✗ %s\033[0m\n" "$*"; exit 1; }
@@ -33,11 +36,11 @@ rm -rf "$BUILD"; mkdir -p "$BUILD"
 FLAGS=(-O -swift-version 5 -target arm64-apple-macos26.0)
 
 xcrun --sdk macosx swiftc "${FLAGS[@]}" \
-    Shared/Shared.swift Shared/SMC.swift Daemon/main.swift \
+    Shared/Shared.swift Shared/SMC.swift Shared/Policy.swift Daemon/main.swift \
     -o "$BUILD/batterykitd"
 
 xcrun --sdk macosx swiftc "${FLAGS[@]}" -parse-as-library \
-    Shared/Shared.swift Shared/SMC.swift App/Model.swift App/Views.swift \
+    Shared/Shared.swift Shared/SMC.swift Shared/Policy.swift App/Model.swift App/Views.swift \
     -o "$BUILD/BatteryKit"
 
 # App bundle
@@ -54,8 +57,8 @@ cat > "$B/Contents/Info.plist" <<PLIST
     <key>CFBundleIdentifier</key><string>com.batterykit.app</string>
     <key>CFBundleExecutable</key><string>BatteryKit</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>2.9</string>
-    <key>CFBundleVersion</key><string>2</string>
+    <key>CFBundleShortVersionString</key><string>$VERSION</string>
+    <key>CFBundleVersion</key><string>$VERSION</string>
     <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSUIElement</key><true/>
@@ -93,7 +96,7 @@ sudo pkill -x batterykitd 2>/dev/null || true
 pkill -x BatteryKit 2>/dev/null || true
 sleep 1
 
-for f in /usr/local/bin/batterykitd /usr/local/bin/batterykit /usr/local/sbin/batterykitd; do
+for f in /usr/local/bin/batterykitd /usr/local/bin/batterykit /usr/local/sbin/batterykitd /usr/local/libexec/batterykitd; do
     if [[ -e "$f" || -L "$f" ]]; then sudo mv "$f" "$BACKUP/" && echo "  moved $f"; fi
 done
 for a in "/Applications/BatteryKit.app" "$HOME/Applications/BatteryKit.app"; do
@@ -146,7 +149,16 @@ sudo tee "$DAEMON_PLIST" >/dev/null <<PLIST
 PLIST
 sudo chown root:wheel "$DAEMON_PLIST"
 sudo chmod 644 "$DAEMON_PLIST"
-sudo launchctl bootstrap system "$DAEMON_PLIST"
+# The old service can take a moment to finish unloading; retry instead of stopping half-installed.
+bootstrap() {   # bootstrap <domain> <plist> [sudo]
+    local i
+    for i in 1 2 3 4 5; do
+        if ${3:-} launchctl bootstrap "$1" "$2" 2>/dev/null; then return 0; fi
+        sleep 2
+    done
+    ${3:-} launchctl bootstrap "$1" "$2"
+}
+bootstrap system "$DAEMON_PLIST" sudo
 sudo launchctl enable "system/$DAEMON_LABEL"
 
 # ---------------------------------------------------------------- install app
@@ -168,7 +180,7 @@ cat > "$AGENT_PLIST" <<PLIST
 </dict>
 </plist>
 PLIST
-launchctl bootstrap "gui/$UID_NUM" "$AGENT_PLIST"
+bootstrap "gui/$UID_NUM" "$AGENT_PLIST"
 
 # The build folder holds a second copy of the app; remove it so only /Applications/BatteryKit.app shows up.
 rm -rf "$BUILD"
