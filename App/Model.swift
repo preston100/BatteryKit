@@ -49,7 +49,7 @@ final class Model: ObservableObject {
     @Published var theme: AppTheme = AppTheme(rawValue: UserDefaults.standard.string(forKey: "theme") ?? "") ?? .color {
         didSet {
             UserDefaults.standard.set(theme.rawValue, forKey: "theme")
-            applyAppearance()
+            scheduleAppearance()
         }
     }
 
@@ -58,13 +58,31 @@ final class Model: ObservableObject {
         NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light
     }
 
+    private var appearancePending = false
+
+    /// Applies the theme's light/dark setting on the next run-loop pass, once, however many
+    /// times the theme changed in between. Changing the app's appearance in the middle of a
+    /// click makes AppKit restyle the panel while SwiftUI is still handling that click, which
+    /// could leave the theme picker stuck when themes were switched quickly.
+    func scheduleAppearance() {
+        guard !appearancePending else { return }
+        appearancePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.appearancePending = false
+            self.applyAppearance()
+        }
+    }
+
     /// Forces the whole app (menu bar panel included) into dark or light for those themes.
     func applyAppearance() {
+        let wanted: NSAppearance?
         switch theme {
-        case .dark: NSApp?.appearance = NSAppearance(named: .darkAqua)
-        case .light: NSApp?.appearance = NSAppearance(named: .aqua)
-        default: NSApp?.appearance = nil
+        case .dark: wanted = NSAppearance(named: .darkAqua)
+        case .light: wanted = NSAppearance(named: .aqua)
+        default: wanted = nil
         }
+        if NSApp?.appearance?.name != wanted?.name { NSApp?.appearance = wanted }
     }
     /// Simple shows the essentials only; Advanced is the full panel.
     @Published var simple: Bool = UserDefaults.standard.bool(forKey: "simpleMode") {
@@ -132,6 +150,22 @@ final class Model: ObservableObject {
                 panel.contentView = host
                 panel.orderFrontRegardless()
                 debugPanel = panel
+                // BK_STRESS=1: flip through the themes and both panel modes much faster than anyone can click.
+                if ProcessInfo.processInfo.environment["BK_STRESS"] != nil {
+                    var n = 0
+                    Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { t in
+                        Task { @MainActor in
+                            n += 1
+                            self.theme = AppTheme.allCases[n % 4]
+                            if n % 7 == 0 { self.simple.toggle() }
+                            if n == 1 { self.selectedMetric = .apps }
+                            if n >= 200 {
+                                t.invalidate()
+                                FileHandle.standardError.write("stress ok theme=\(self.theme.rawValue)\n".data(using: .utf8)!)
+                            }
+                        }
+                    }
+                }
                 FileHandle.standardError.write("debug panel \(panel.frame) visible=\(panel.isVisible) size=\(size)\n".data(using: .utf8)!)
             }
         }

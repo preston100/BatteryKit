@@ -13,7 +13,7 @@ enum BKPaths {
     static let firmwareOriginal = dir + "/firmware-limit-original"
 }
 
-let bkVersion = "3.0"
+let bkVersion = "3.0.1"
 
 // MARK: - Config (written by the app, read by the daemon)
 

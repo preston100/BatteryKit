@@ -40,13 +40,10 @@ struct ContentView: View {
             default: Color.clear
             }
 
-            // On the glass themes, one container for every glass shape, so they are lit and
-            // blended as one surface. Dark and Light have solid panels and don't need one.
-            if m.theme == .glass || m.theme == .color {
-                GlassEffectContainer(spacing: 4) { PanelStack() }
-            } else {
-                PanelStack()
-            }
+            // One container for every glass shape, so they are lit and blended as one surface.
+            // It stays in place for every theme: swapping it in and out would rebuild the whole
+            // panel, theme picker included, in the middle of a click.
+            GlassEffectContainer(spacing: 4) { PanelStack() }
         }
         .frame(width: 420)
         // Liquid Glass: the menu bar window's own backdrop is removed, so each module is real
@@ -60,7 +57,7 @@ struct ContentView: View {
         // Explicit text colour: black on Light, white on Dark (secondary text follows automatically).
         .foregroundStyle(m.theme == .light ? Color.black : (m.theme == .dark ? Color.white : Color.primary))
         .onAppear {
-            m.applyAppearance()
+            m.scheduleAppearance()
             m.setVisible(true)
         }
         .onDisappear { m.setVisible(false) }
@@ -168,7 +165,11 @@ struct WindowBackdrop: NSViewRepresentable {
 
     func makeNSView(context: Context) -> Probe { Probe() }
     func updateNSView(_ view: Probe, context: Context) {
-        if view.clear != clear { view.clear = clear }
+        guard view.clear != clear else { return }
+        // Never touch the window in the middle of a SwiftUI update: do it right after.
+        DispatchQueue.main.async { [weak view] in
+            if let view, view.clear != clear { view.clear = clear }
+        }
     }
 }
 
@@ -1102,7 +1103,7 @@ struct LiveAppsList: View {
                             .font(.callout)
                             .lineLimit(1)
                             .truncationMode(.tail)
-                            .frame(width: 190, alignment: .leading)
+                            .frame(width: 150, alignment: .leading)
                         GeometryReader { geo in
                             Capsule()
                                 .fill(LinearGradient(colors: [Color.pink.opacity(0.6), Color.pink],
@@ -1147,26 +1148,37 @@ struct AppsBreakdown: View {
         if r.isEmpty {
             EmptyHistory()
         } else {
-            Chart(r) { row in
-                BarMark(x: .value("Energy", row.wh), y: .value("App", row.name))
-                    .foregroundStyle(LinearGradient(colors: [Color.pink.opacity(0.65), Color.pink],
-                                                    startPoint: .leading, endPoint: .trailing))
-                    .cornerRadius(6)
-                    .annotation(position: .trailing) {
-                        Text(String(format: "%.1f Wh", row.wh))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+            // Plain rows instead of a chart: the name, bar and value each get their own space,
+            // so long app names can't run into the bars.
+            let maxWh = max(r.map(\.wh).max() ?? 1, 0.01)
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(r) { row in
+                    HStack(spacing: 10) {
+                        Text(row.name)
+                            .font(.callout)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(width: 150, alignment: .leading)
+                        GeometryReader { geo in
+                            Capsule()
+                                .fill(LinearGradient(colors: [Color.pink.opacity(0.6), Color.pink],
+                                                     startPoint: .leading, endPoint: .trailing))
+                                .frame(width: max(4, geo.size.width * row.wh / maxWh))
+                        }
+                        .frame(height: 6)
+                        Text(String(format: row.wh >= 10 ? "%.0f Wh" : "%.1f Wh", row.wh))
+                            .font(.system(.caption, design: .rounded).weight(.semibold))
+                            .monospacedDigit()
+                            .frame(width: 52, alignment: .trailing)
                     }
+                    .accessibilityElement(children: .combine)
+                }
             }
-            .chartXAxis(.hidden)
-            .chartYAxis {
-                AxisMarks { _ in AxisValueLabel().font(.caption) }
-            }
-            .frame(height: CGFloat(r.count) * 26 + 8)
 
             Text("Estimated energy each app used in this period, based on macOS energy impact.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -1268,7 +1280,6 @@ struct ThemePicker: View {
         }
         .padding(4)
         .panel(.capsule)
-        .animation(.snappy(duration: 0.2), value: m.theme)
     }
 }
 
